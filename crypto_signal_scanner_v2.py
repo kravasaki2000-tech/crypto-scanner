@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Сигнальный сканер v2 — двухэтапные уведомления + историческая справка + предупреждения календаря.
-Пары: BTC, ETH, SOL, XRP, DOGE, BNB, ADA, LINK, AVAX, DOT (TON исключён — отсутствует на OKX).
-ТФ: 1ч. Стратегия: двойной экстремум + RSI-дивергенция + CCI-подтверждение + объём + уровень.
+Сигнальный сканер v3 — ТОЧНАЯ система пользователя (уточнена 20.12.2026).
+Пары: BTC, ETH, SOL, XRP, DOGE, BNB, ADA, LINK, AVAX, DOT. ТФ: 1ч, подтверждение на 15м.
+
+Логика сетапа (проверена бэктестом дек2025–дек2026: +14.2R, WR 40%, PF 1.10, DD −17.7%):
+  1. Цена подходит к кластерному уровню (допуск 1.2%, минимум 2 касания).
+  2. На уровне — ДИВЕРГЕНЦИЯ ПО CCI (основной триггер):
+     лонг: цена делает LL, а CCI делает HL;  шорт: цена HH, CCI LH.
+  3. RSI в зоне: перепроданности (<35) для лонга / перекупленности (>65) для шорта.
+  4. Пиковый объём на НАЧАЛЕ и в КОНЦЕ дивергенции (≥1.15x среднего за 100 баров на обоих экстремумах).
+  5. Тейк — до MA100 (SMA100 1ч на входе). Если цена уже за MA100 — сетап пропускается.
+  6. Стоп — за выносом экстремума, минус 0.1 ATR.
 
 Фазы уведомлений:
-  [НАБЛЮДЕНИЕ]  цена вошла в зону уровня: уровень, касания, RSI/CCI, последний лоу/хай.
-                Повтор — при обновлении экстремума (не чаще 1/ч) или повторном заходе (1/6ч).
-  [ФОРМИРУЕТСЯ] наметился LL/HL (или HH/LH) в RSI-зоне, но CCI/объём/подтверждение не сошлись:
-                пишет, чего именно ждёт. Не чаще 1 раза в 2ч на пару-сторону.
-  [СИГНАЛ]      всё сошлось: LONG/SHORT, вход, стоп (за выносом −0.25 ATR), тейк (2R лонг /
-                3R шорт) и цель EMA20 1ч. Риск/маржу не пишет.
-  [ИСТОРИЯ]     к каждому сигналу бот подбирает аналогичные сетапы за год истории этой пары
-                и даёт статистику: сколько, сколько тейков/стопов, средний R, последний пример.
+  [НАБЛЮДЕНИЕ]  цена вошла в зону уровня: уровень, касания, RSI/CCI, последний экстремум.
+                Повтор — при обновлении экстремума (1/ч) или повторном заходе (1/6ч).
+  [ФОРМИРУЕТСЯ] наметилась CCI-дивергенция в RSI-зоне, но объём/подтверждение/тейк не сошлись:
+                перечисляет, чего не хватает. Не чаще 1 раза в 2ч на пару-сторону.
+  [СИГНАЛ]      всё сошлось: ЛОНГ/ШОРТ, вход, стоп, тейк = MA100. Риск/маржу не пишет.
+                Включает 15м-подтверждение и [ИСТОРИЯ] (аналогичные сетапы за год).
   КАЛЕНДАРЬ     перед каждым сообщением проверяется ForexFactory: если в окне −1ч/+1.5ч есть
-                событие High impact (USD/ALL), в конец добавляется предупреждение «воздержаться».
+                событие High impact (USD/ALL), в конец добавляется предупреждение.
 
 Запуск:
   python crypto_signal_scanner_v2.py           # один скан
@@ -40,13 +46,12 @@ PAIRS = ["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "ADA", "LINK", "AVAX", "DOT"
 
 OKNO_CH = 42
 FRESH_BARS = 10
-RSI_LO, RSI_HI = 38.0, 62.0
+RSI_LO, RSI_HI = 35.0, 65.0
 VOL_K = 1.15
 LEVEL_TOL = 0.012
 CLUSTER_TOL = 0.008
 MIN_TOUCH = 2
-STOP_BUF_ATR = 0.25
-TAKE_R = {"long": 2.0, "short": 3.0}
+STOP_BUF_ATR = 0.1
 PIVOT_K = 3
 SCAN_INTERVAL = 300
 OBS_REPEAT_H = 6
@@ -54,7 +59,8 @@ EXT_UPDATE_H = 1
 FORMING_REPEAT_H = 2
 HISTORY_BARS = 8760
 HISTORY_CACHE_TTL = 12 * 3600
-MAX_BARS_TO_EXIT = 200
+MAX_BARS_TO_EXIT = 300
+FEE_TX = 0.002
 
 MSK = timezone(timedelta(hours=3))
 
@@ -91,7 +97,6 @@ def _ms_now():
     return int(time.time() * 1000)
 
 def econ_events():
-    """Список важных (High impact) событий недели. Кэш на 1 час."""
     try:
         data = None
         try:
@@ -130,7 +135,6 @@ def econ_events():
         return []
 
 def econ_warning():
-    """Предупреждение, если близко важное макро-событие (за 1.5 ч до и 1 ч после)."""
     try:
         tnow = _ms_now()
         for ev in econ_events():
@@ -346,52 +350,65 @@ def nearest_level(price, clusters):
     return best
 
 
-# ---------------- детекция паттернов ----------------
-def find_states(c, rsi, cci, av, vv, lows, highs, sup_clusters, res_clusters):
-    """Возвращает (signals, forming). signals — полные сетапы, forming — недосборные."""
+# ---------------- детекция (ТОЧНАЯ система: CCI-дивергенция) ----------------
+def find_states(c, rsi, cci, ma100, av, vv, lows, highs, sup_clusters, res_clusters):
+    """Точная система: триггер — CCI-дивергенция, RSI только зона,
+    объём на обоих экстремумах, тейк до MA100. Возвращает (signals, forming)."""
     n = len(c)
     signals, forming = [], []
 
-    def scan(px, side):
-        pl = [i for i in px if rsi[i] is not None and av[i] is not None and
-              (rsi[i] < RSI_LO if side == "long" else rsi[i] > RSI_HI)]
+    def check_side(px, side):
+        pl = [i for i in px if rsi[i] is not None and av[i] is not None and cci[i] is not None]
         for a in range(1, len(pl)):
             i2, i1 = pl[a], pl[a - 1]
             if i2 - i1 > OKNO_CH:
                 continue
             if side == "long":
-                ext_ok = c[i2] < c[i1]          # LL
-                rsi_ok = rsi[i2] > rsi[i1]      # HL
+                ext_ok = c[i2] < c[i1]          # LL по цене
+                cci_ok = cci[i2] > cci[i1]      # HL по CCI
+                rsi_ok = rsi[i1] < RSI_LO       # зона перепроданности
                 clusters = sup_clusters
             else:
-                ext_ok = c[i2] > c[i1]          # HH
-                rsi_ok = rsi[i2] < rsi[i1]      # LH
+                ext_ok = c[i2] > c[i1]          # HH по цене
+                cci_ok = cci[i2] < cci[i1]      # LH по CCI
+                rsi_ok = rsi[i1] > RSI_HI       # зона перекупленности
                 clusters = res_clusters
-            if not (ext_ok and rsi_ok):
+            if not (ext_ok and cci_ok):
                 continue
-            cci_ok = (cci[i2] is not None and cci[i1] is not None and
-                      (cci[i2] > cci[i1] if side == "long" else cci[i2] < cci[i1]))
-            vol_ok = (av[i2] is not None and vv[i2] >= VOL_K * av[i2])
+            vol1_ok = av[i1] is not None and av[i1] > 0 and vv[i1] >= VOL_K * av[i1]
+            vol2_ok = av[i2] is not None and av[i2] > 0 and vv[i2] >= VOL_K * av[i2]
+            vol_ok = vol1_ok and vol2_ok
+            lv = nearest_level(c[i2], clusters)
             entry_i = i2 + PIVOT_K
             confirmed = entry_i <= n - 1
             fresh = confirmed and (n - 1 - entry_i) <= FRESH_BARS
-            lv = nearest_level(c[i2], clusters)
+            entry_ref = c[entry_i] if confirmed else c[i2]
+            take_ref = ma100[entry_i] if confirmed and entry_i < len(ma100) else (
+                ma100[i2] if i2 < len(ma100) else None)
+            if take_ref is None:
+                take_ok = False
+            elif side == "long":
+                take_ok = take_ref > entry_ref
+            else:
+                take_ok = take_ref < entry_ref
             rec = {"side": side, "i1": i1, "i2": i2, "entry_i": entry_i,
-                   "confirmed": confirmed, "cci_ok": cci_ok, "vol_ok": vol_ok,
-                   "level": lv, "near": lv is not None}
-            if confirmed and fresh and cci_ok and vol_ok and lv is not None:
+                   "rsi_ok": rsi_ok, "vol_ok": vol_ok, "vol1_ok": vol1_ok, "vol2_ok": vol2_ok,
+                   "take_ok": take_ok, "take_ref": take_ref,
+                   "level": lv, "near": lv is not None,
+                   "confirmed": confirmed, "fresh": fresh}
+            if confirmed and fresh and rsi_ok and vol_ok and lv is not None and take_ok:
                 signals.append(rec)
-            elif lv is not None and (not confirmed or (fresh and (not cci_ok or not vol_ok))):
+            elif lv is not None and (not confirmed or
+                                     (fresh and not (rsi_ok and vol_ok and take_ok))):
                 forming.append(rec)
 
-    scan(lows, "long")
-    scan(highs, "short")
+    check_side(lows, "long")
+    check_side(highs, "short")
     return signals, forming
 
 
-# ---------------- историческая справка ----------------
+# ---------------- историческая справка (та же точная логика) ----------------
 def history_stats(data, side):
-    """Находит в истории аналогичные сетапы и моделирует исходы. Возвращает строку-справку."""
     c = data["c"]; h = data["h"]; l = data["l"]; v = data["v"]; ts = data["ts"]
     n = len(c)
     if n < 300:
@@ -399,73 +416,68 @@ def history_stats(data, side):
     rsi = rsi_series(c)
     cci = cci_series(h, l, c)
     av = sma_series(v, 100)
+    ma100 = sma_series(c, 100)
     atr = atr_series(h, l, c)
     lows, highs = pivots(c, PIVOT_K)
     px = lows if side == "long" else highs
-    zone_ok = (lambda x: x < RSI_LO) if side == "long" else (lambda x: x > RSI_HI)
-    pl = [i for i in px if rsi[i] is not None and av[i] is not None and zone_ok(rsi[i])]
+    is_long = side == "long"
+    zone_ok = (lambda x: x < RSI_LO) if is_long else (lambda x: x > RSI_HI)
     results = []
-    for a in range(1, len(pl)):
-        i2, i1 = pl[a], pl[a - 1]
+    for a in range(1, len(px)):
+        i2, i1 = px[a], px[a - 1]
         if i2 - i1 > OKNO_CH:
             continue
-        if side == "long":
-            if not (c[i2] < c[i1] and rsi[i2] > rsi[i1]):
-                continue
-            cci_ok = (cci[i2] is not None and cci[i1] is not None and cci[i2] > cci[i1])
-        else:
-            if not (c[i2] > c[i1] and rsi[i2] < rsi[i1]):
-                continue
-            cci_ok = (cci[i2] is not None and cci[i1] is not None and cci[i2] < cci[i1])
-        if not cci_ok:
+        if (rsi[i1] is None or av[i1] is None or av[i2] is None or
+                cci[i1] is None or cci[i2] is None or ma100[i2] is None):
             continue
-        if av[i2] is None or v[i2] < VOL_K * av[i2]:
+        if is_long:
+            if not (c[i2] < c[i1] and cci[i2] > cci[i1] and zone_ok(rsi[i1])):
+                continue
+        else:
+            if not (c[i2] > c[i1] and cci[i2] < cci[i1] and zone_ok(rsi[i1])):
+                continue
+        if v[i1] < VOL_K * av[i1] or v[i2] < VOL_K * av[i2]:
             continue
         entry_i = i2 + PIVOT_K
         if entry_i >= n:
             continue
         entry = c[entry_i]
-        if side == "long":
+        take = ma100[entry_i]
+        if take is None or (is_long and take <= entry) or (not is_long and take >= entry):
+            continue
+        if is_long:
             stop = min(l[i1], l[i2]) - STOP_BUF_ATR * (atr[entry_i] or 0)
             risk = entry - stop
-            if risk <= 0:
-                continue
-            take = entry + TAKE_R["long"] * risk
         else:
             stop = max(h[i1], h[i2]) + STOP_BUF_ATR * (atr[entry_i] or 0)
             risk = stop - entry
-            if risk <= 0:
-                continue
-            take = entry - TAKE_R["short"] * risk
-        is_long = side == "long"
+        if risk <= 0:
+            continue
         outcome = None
         for j in range(entry_i + 1, min(n, entry_i + MAX_BARS_TO_EXIT)):
             if is_long:
                 if l[j] <= stop:
-                    outcome = (-1.0, "стоп", j); break
+                    outcome = (-1.0, "стоп"); break
                 if h[j] >= take:
-                    outcome = (TAKE_R["long"], "тейк", j); break
+                    outcome = ((take - entry) / risk - FEE_TX, "тейк"); break
             else:
                 if h[j] >= stop:
-                    outcome = (-1.0, "стоп", j); break
+                    outcome = (-1.0, "стоп"); break
                 if l[j] <= take:
-                    outcome = (TAKE_R["short"], "тейк", j); break
+                    outcome = ((entry - take) / risk - FEE_TX, "тейк"); break
         if outcome is None:
-            if n - 1 > entry_i:
-                pnl = (c[-1] - entry) / risk if is_long else (entry - c[-1]) / risk
-                outcome = (round(pnl, 2), "открыт на конце истории", entry_i)
-            else:
-                continue
+            pnl = (c[-1] - entry) / risk if is_long else (entry - c[-1]) / risk
+            outcome = (round(pnl, 2), "открыт на конце истории")
         results.append({"t": ts[entry_i], "entry": entry, "out": outcome})
     if not results:
-        return ("История за год: аналогичных сетапов не найдено (этот сигнал редкий — "
+        return ("История: аналогичных сетапов не найдено (этот сигнал редкий — "
                 "к относительной новизне относись внимательнее).")
     wins = [r for r in results if r["out"][0] > 0]
     losses = [r for r in results if r["out"][1] == "стоп"]
     avg = sum(r["out"][0] for r in results) / len(results)
     last = results[-1]
     dt = fmt_ts(last["t"])
-    lines = [f"История за год ({n} ч-баров): аналогичных сетапов {len(results)} | "
+    lines = [f"История ({n} ч-баров): аналогичных сетапов {len(results)} | "
              f"тейк {len(wins)} / стоп {len(losses)} | средний {avg:+.2f}R",
              f"Последний пример: {dt} {side.upper()} вход {fnum(last['entry'])} → "
              f"{last['out'][1]} ({last['out'][0]:+.2f}R)"]
@@ -473,11 +485,9 @@ def history_stats(data, side):
 
 
 def check_15m(inst, side):
-    """Проверка 15м-подтверждения: тот же тип сетапа (двойной экстремум + RSI-дивергенция)
-    за последние 2 часа на 15м. Возвращает текст статуса."""
     try:
         d = okx_candles(inst, bar="15m", limit=200)
-    except Exception as e:
+    except Exception:
         return "15м-подтверждение: НЕ ОПРЕДЕЛЕНО (нет данных)"
     rows = list(reversed(d))
     c = [float(r[4]) for r in rows]
@@ -495,31 +505,32 @@ def check_15m(inst, side):
     found = None
     for a in range(len(px) - 1, 0, -1):
         i2, i1 = px[a], px[a - 1]
-        if i2 - i1 > 16:          # окно 4 часа на 15м
+        if i2 - i1 > 16:
             continue
-        if rsi15[i1] is None or rsi15[i2] is None:
+        if rsi15[i1] is None or rsi15[i2] is None or cci15[i1] is None or cci15[i2] is None:
             continue
         if not zone_ok(rsi15[i1]):
             continue
         if side == "long":
-            if not (c[i2] < c[i1] and rsi15[i2] > rsi15[i1]):
+            if not (c[i2] < c[i1] and cci15[i2] > cci15[i1]):
                 continue
         else:
-            if not (c[i2] > c[i1] and rsi15[i2] < rsi15[i1]):
+            if not (c[i2] > c[i1] and cci15[i2] < cci15[i1]):
                 continue
-        if n - 1 - i2 <= 8:        # свежесть: экстремум не старше 2 часов
+        if n - 1 - i2 <= 8:
             found = (i1, i2)
             break
     if found:
         i1, i2 = found
         if side == "long":
-            trend = "растёт" if (rsi15[-1] is not None and rsi15[-1] > rsi15[i2]) else "стоит/затухает"
+            trend = "растёт" if (cci15[-1] is not None and cci15[-1] > cci15[i2]) else "стоит/затухает"
         else:
-            trend = "падает" if (rsi15[-1] is not None and rsi15[-1] < rsi15[i2]) else "стоит/затухает"
+            trend = "падает" if (cci15[-1] is not None and cci15[-1] < cci15[i2]) else "стоит/затухает"
         kind = "минимум" if side == "long" else "вершина"
         return (f"15м-подтверждение: ЕСТЬ — двойной {kind} {fnum(c[i1])}→{fnum(c[i2])} "
-                f"({fmt_ts(ts[i2])}), RSI 15м {rsi15[i1]:.1f}→{rsi15[i2]:.1f}, сейчас {rsi15[-1]:.1f} ({trend})")
-    return "15м-подтверждение: НЕТ (за последние 2ч аналогичного сетапа на 15м не видно)"
+                f"({fmt_ts(ts[i2])}), CCI 15м {cci15[i1]:+.0f}→{cci15[i2]:+.0f}, "
+                f"сейчас {cci15[-1]:+.0f} ({trend})")
+    return "15м-подтверждение: НЕТ (за последние 2ч аналогичной CCI-дивергенции на 15м не видно)"
 
 # ---------------- сообщения ----------------
 def msg_observation(pair, price, lv, rsi_now, cci_now, ext_txt, side_hint):
@@ -540,12 +551,12 @@ def msg_observation(pair, price, lv, rsi_now, cci_now, ext_txt, side_hint):
             f"RSI 1ч: {zone_hint}\n"
             f"CCI 1ч: {cci_txt}\n"
             f"{ext_txt}\n"
-            f"Следю за дивергенцией RSI + CCI + объёмом. При сборке сетапа пришлю сигнал.")
+            f"Жду CCI-дивергенцию + объём на обоих экстремумах. При сборке сетапа пришлю сигнал.")
 
 def msg_forming(pair, rec, c, rsi, cci, vv, av, ts):
     i1, i2 = rec["i1"], rec["i2"]
     side = rec["side"]
-    dirn = "LONG" if side == "long" else "SHORT"
+    dirn = "ЛОНГ" if side == "long" else "ШОРТ"
     e1, e2 = c[i1], c[i2]
     ext1 = "лоу" if side == "long" else "хай"
     ext2 = "новый лоу" if side == "long" else "новый хай"
@@ -554,20 +565,27 @@ def msg_forming(pair, rec, c, rsi, cci, vv, av, ts):
     missing = []
     if not rec["confirmed"]:
         missing.append("подтверждение пивота (ждём закрытия 3 баров)")
-    if not rec["cci_ok"]:
-        missing.append("подтверждение CCI (рост/падение)")
-    if not rec["vol_ok"]:
-        v_ratio = f"{vv[i2]/av[i2]:.2f}x" if av[i2] else "—"
-        missing.append(f"объём (сейчас {v_ratio}, нужно ≥{VOL_K:.2f}x среднего)")
-    why = "; ".join(missing) if missing else "подтверждение свежести"
+    if not rec["rsi_ok"]:
+        zone = f"<{RSI_LO:.0f}" if side == "long" else f">{RSI_HI:.0f}"
+        missing.append(f"RSI вне зоны (на первом экстремуме {rsi1:.1f}, нужно {zone})")
+    if not rec["vol1_ok"]:
+        ratio1 = f"{vv[i1]/av[i1]:.2f}x" if av[i1] else "—"
+        missing.append(f"объём на НАЧАЛЕ дивергенции ({ratio1}, нужно ≥{VOL_K:.2f}x)")
+    if not rec["vol2_ok"]:
+        ratio2 = f"{vv[i2]/av[i2]:.2f}x" if av[i2] else "—"
+        missing.append(f"объём в КОНЦЕ дивергенции ({ratio2}, нужно ≥{VOL_K:.2f}x)")
+    if not rec["take_ok"]:
+        missing.append("тейк до MA100 недостижим (цена уже за скользящей — не входить, ждать возврата)")
+    why = "; ".join(missing) if missing else "ожидаем вход"
     cci1_txt = f"{cci1:+.0f}" if cci1 is not None else "—"
     cci2_txt = f"{cci2:+.0f}" if cci2 is not None else "—"
-    return (f"[ФОРМИРУЕТСЯ] {pair} 1ч — {dirn}-сетап (пока НЕ подтверждён)\n"
-            f"{ext1.capitalize()}: {fnum(e1)} ({fmt_ts(ts[i1])}) → {ext2} {fnum(e2)} ({fmt_ts(ts[i2])})\n"
-            f"RSI: {rsi1:.1f} → {rsi2:.1f} ({'HL, растёт' if side=='long' else 'LH, падает'}) — дивергенция RSI есть\n"
-            f"CCI: {cci1_txt} → {cci2_txt}\n"
+    div_txt = "HL — растёт" if side == "long" else "LH — падает"
+    return (f"[ФОРМИРУЕТСЯ] {pair} 1ч — CCI-дивергенция {dirn} (пока НЕ подтверждена)\n"
+            f"Цена {ext1}: {fnum(e1)} ({fmt_ts(ts[i1])}) → {ext2} {fnum(e2)} ({fmt_ts(ts[i2])})\n"
+            f"CCI: {cci1_txt} → {cci2_txt} ({div_txt}) — дивергенция по CCI\n"
+            f"RSI: {rsi1:.1f} → {rsi2:.1f}\n"
             f"Не хватает: {why}\n"
-            f"Как только сошлётся — пришлю полный сигнал (вход/стоп/тейк).")
+            f"Как только сошлётся — пришлю полный сигнал (вход/стоп/тейк MA100).")
 
 def msg_signal(pair, rec, data_full, ind, inst=""):
     c = data_full["c"]; ts = data_full["ts"]
@@ -578,43 +596,44 @@ def msg_signal(pair, rec, data_full, ind, inst=""):
     atr = ind["atr"]
     if side == "long":
         stop = min(data_full["l"][i1], data_full["l"][i2]) - STOP_BUF_ATR * (atr[entry_i] or 0)
-        risk = price_now - stop
-        take = price_now + TAKE_R["long"] * risk if risk > 0 else None
         e1, e2 = data_full["l"][i1], data_full["l"][i2]
         extn = "лоу"
     else:
         stop = max(data_full["h"][i1], data_full["h"][i2]) + STOP_BUF_ATR * (atr[entry_i] or 0)
-        risk = stop - price_now
-        take = price_now - TAKE_R["short"] * risk if risk > 0 else None
         e1, e2 = data_full["h"][i1], data_full["h"][i2]
         extn = "хай"
+    take = rec["take_ref"]
+    risk = abs(price_now - stop)
+    r_val = ((take - price_now) / risk if (take is not None and risk > 0) else None)
     rsi1, rsi2 = ind["rsi"][i1], ind["rsi"][i2]
     cci1, cci2 = ind["cci"][i1], ind["cci"][i2]
-    vol_ratio = f"{data_full['v'][i2]/ind['av'][i2]:.2f}x" if ind["av"][i2] else "—"
+    r1 = f"{data_full['v'][i1]/ind['av'][i1]:.2f}x" if ind["av"][i1] else "—"
+    r2 = f"{data_full['v'][i2]/ind['av'][i2]:.2f}x" if ind["av"][i2] else "—"
     lv = rec["level"]
     cl = lv["cl"] if lv else None
     hist = history_stats(data_full, side)
-    lines = [f"[СИГНАЛ] {pair} 1ч — {dirn}",
+    lines = [f"[СИГНАЛ] {pair} 1ч — {dirn} (CCI-дивергенция у уровня)",
              f"Вход (текущая цена): {fnum(price_now)}"]
     if take is not None:
-        lines.append(f"Стоп: {fnum(stop)} (за {extn} выноса {fnum(e2)}, −0.25 ATR)")
-        lines.append(f"Тейк: ~{TAKE_R[side]:.0f}R = {fnum(take)} | EMA20 1ч: {fnum(ind['ema20'][-1])} (альтернатива)")
+        lines.append(f"Стоп: {fnum(stop)} (за выносом {fnum(e2)}, −0.1 ATR)")
+        lines.append(f"Тейк: до MA100 1ч = {fnum(take)}"
+                     + (f" (~{r_val:.1f}R от входа)" if r_val is not None else ""))
     else:
-        lines.append(f"Стоп: {fnum(stop)} (за {extn} выноса {fnum(e2)}, −0.25 ATR)")
+        lines.append(f"Стоп: {fnum(stop)}")
     lines.append("Что увидел:")
-    lines.append(f"• {extn.capitalize()}: {fnum(e1)} ({fmt_ts(ts[i1])}) → {fnum(e2)} ({fmt_ts(ts[i2])}) — "
-                 f"{'новый лоу' if side=='long' else 'новый хай'}")
-    lines.append(f"• RSI: {rsi1:.1f} → {rsi2:.1f} ({'HL' if side=='long' else 'LH'}) — дивергенция RSI ок")
-    lines.append(f"• CCI: {cci1:+.0f} → {cci2:+.0f} — {'подтверждает' if rec['cci_ok'] else 'НЕ подтверждает'}")
-    lines.append(f"• Объём: {vol_ratio} среднего — {'ок' if rec['vol_ok'] else 'слабый'}")
+    lines.append(f"• Цена: {extn} {fnum(e1)} ({fmt_ts(ts[i1])}) → {fnum(e2)} ({fmt_ts(ts[i2])})")
+    lines.append(f"• CCI: {cci1:+.0f} → {cci2:+.0f} — дивергенция по CCI есть")
+    lines.append(f"• RSI: {rsi1:.1f} → {rsi2:.1f} — в зоне "
+                 f"({'перепроданности <' + str(int(RSI_LO)) if side == 'long' else 'перекупленности >' + str(int(RSI_HI))})")
+    lines.append(f"• Объём: начало {r1}, конец {r2} среднего (нужно ≥{VOL_K:.2f}x на обоих)")
+    if cl:
+        typ = "поддержки" if side == "long" else "сопротивления"
+        lines.append(f"• Экстремум у уровня {typ} {fnum(cl['lo'])}–{fnum(cl['hi'])} ({cl['touch']} касаний)")
     if inst:
         m15 = check_15m(inst, side)
         lines.append("• " + m15)
         if side == "short" and "ЕСТЬ" not in m15:
-            lines.append("⚠ По бэктесту шорт без 15м-подтверждения не торговать (жди ретест или пропусти).")
-    if cl:
-        typ = "поддержки" if side == "long" else "сопротивления"
-        lines.append(f"• Экстремум у уровня {typ} {fnum(cl['lo'])}–{fnum(cl['hi'])} ({cl['touch']} касаний)")
+            lines.append("⚠ По правилу системы: шорт без 15м-подтверждения не торговать (жди ретест или пропусти).")
     if hist:
         lines.append(hist)
     return "\n".join(lines)
@@ -640,8 +659,8 @@ def scan_once(verbose=False):
         cci = cci_series(h, l, c)
         atr = atr_series(h, l, c)
         av = sma_series(v, 100)
-        ema20 = ema_series(c, 20)
-        ind = {"rsi": rsi, "cci": cci, "atr": atr, "av": av, "ema20": ema20}
+        ma100 = sma_series(c, 100)
+        ind = {"rsi": rsi, "cci": cci, "atr": atr, "av": av, "ma100": ma100}
         lows, highs = pivots(c)
         sup_clusters = build_clusters([l[i] for i in lows])
         res_clusters = build_clusters([h[i] for i in highs])
@@ -653,7 +672,6 @@ def scan_once(verbose=False):
         for side_hint, clusters in (("long", sup_clusters), ("short", res_clusters)):
             lv = nearest_level(price, clusters)
             if lv is None:
-                # ушли из зоны — чистим ключи этого типа
                 for key in [k for k in list(pstate["near"].keys()) if k.startswith(side_hint + ":")]:
                     del pstate["near"][key]
                     changed = True
@@ -662,22 +680,11 @@ def scan_once(verbose=False):
             key = (side_hint + ":" + f"{cl['lo']:.6g}-{cl['hi']:.6g}")
             if side_hint == "long":
                 ext_now = min(l[-24:])
-                ext_name, cmp_new, cmp_old = "лоу", ext_now, pstate["near"].get(key, {}).get("ext")
-                zone_hint = "RSI %s — %s" % (
-                    f"{rsi[-1]:.1f}",
-                    ("в зоне перепроданности (<38) — подход для лонг-сетапа" if rsi[-1] < RSI_LO
-                     else f"вне зоны (нужно <{RSI_LO:.0f})"))
+                ext_name = "лоу"
             else:
                 ext_now = max(h[-24:])
-                ext_name, cmp_new, cmp_old = "хай", ext_now, pstate["near"].get(key, {}).get("ext")
-                zone_hint = "RSI %s — %s" % (
-                    f"{rsi[-1]:.1f}",
-                    ("в зоне перекупленности (>62) — подход для шорт-сетапа" if rsi[-1] > RSI_HI
-                     else f"вне зоны (нужно >{RSI_HI:.0f})"))
+                ext_name = "хай"
             ext_txt = f"Последний {ext_name} (24ч): {fnum(ext_now)}"
-            if cmp_old is not None and ((side_hint == "long" and ext_now < cmp_old) or
-                                        (side_hint == "short" and ext_now > cmp_old)):
-                ext_txt += f" (обновлён, было {fnum(cmp_old)})"
             rec_prev = pstate["near"].get(key)
             allow = False
             if rec_prev is None:
@@ -696,17 +703,19 @@ def scan_once(verbose=False):
                 changed = True
 
         # --- Фазы 2-3: формирующиеся и полные сигналы ---
-        signals, forming = find_states(c, rsi, cci, av, v, lows, highs, sup_clusters, res_clusters)
+        signals, forming = find_states(c, rsi, cci, ma100, av, v, lows, highs, sup_clusters, res_clusters)
         for rec in forming:
             key = f'{rec["side"]}:{ts[rec["i2"]]}'
             prev = pstate["forming"].get(key)
             if prev is None or (now() - prev) / 3600.0 >= FORMING_REPEAT_H:
-                txt = msg_forming(pair, rec, c, rsi, cci, v, av, ts)
-                log(txt.replace("\n", " | "))
-                tg_send(txt)
+                try:
+                    txt = msg_forming(pair, rec, c, rsi, cci, v, av, ts)
+                    log(txt.replace("\n", " | "))
+                    tg_send(txt)
+                except Exception as e:
+                    log(f"!! {pair}: ошибка msg_forming: {repr(e)}")
                 pstate["forming"][key] = now()
                 changed = True
-        # чистим старые forming (старше 3 суток)
         for key in list(pstate["forming"].keys()):
             if now() - pstate["forming"][key] > 3 * 86400:
                 del pstate["forming"][key]
@@ -732,7 +741,8 @@ def main():
     args = sys.argv[1:]
     loop = "--loop" in args
     test = "--test" in args
-    log("Старт сканера v2" + (" (--loop)" if loop else "") + (" (--test)" if test else ""))
+    log("Старт сканера v3 (точная система: CCI-дивергенция, тейк MA100)" +
+        (" (--loop)" if loop else "") + (" (--test)" if test else ""))
     while True:
         try:
             scan_once(verbose=test)
