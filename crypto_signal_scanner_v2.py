@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Сигнальный сканер v2 — двухэтапные уведомления + историческая справка.
+Сигнальный сканер v2 — двухэтапные уведомления + историческая справка + предупреждения календаря.
 Пары: BTC, ETH, SOL, XRP, DOGE, BNB, ADA, LINK, AVAX, DOT (TON исключён — отсутствует на OKX).
 ТФ: 1ч. Стратегия: двойной экстремум + RSI-дивергенция + CCI-подтверждение + объём + уровень.
 
@@ -14,6 +14,8 @@
                 3R шорт) и цель EMA20 1ч. Риск/маржу не пишет.
   [ИСТОРИЯ]     к каждому сигналу бот подбирает аналогичные сетапы за год истории этой пары
                 и даёт статистику: сколько, сколько тейков/стопов, средний R, последний пример.
+  КАЛЕНДАРЬ     перед каждым сообщением проверяется ForexFactory: если в окне −1ч/+1.5ч есть
+                событие High impact (USD/ALL), в конец добавляется предупреждение «воздержаться».
 
 Запуск:
   python crypto_signal_scanner_v2.py           # один скан
@@ -22,7 +24,8 @@
 
 Telegram: env-переменные TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID (вписывает пользователь).
 Без них — только консоль и signals.log. Файлы рядом со скриптом:
-scanner_state.json (память), signals.log (лог), history_cache/ (кэш истории, 12ч).
+scanner_state.json (память), signals.log (лог), history_cache/ (кэш истории, 12ч),
+econ_cache.json (кэш календаря, 1ч).
 """
 
 import os, sys, json, time, ssl, urllib.request, urllib.parse
@@ -81,7 +84,74 @@ def log(msg):
     except Exception:
         pass
 
+# ---------------- Экономический календарь (ForexFactory, без ключей) ----------------
+ECON_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "econ_cache.json")
+
+def _ms_now():
+    return int(time.time() * 1000)
+
+def econ_events():
+    """Список важных (High impact) событий недели. Кэш на 1 час."""
+    try:
+        data = None
+        try:
+            with open(ECON_CACHE_FILE, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+            if _ms_now() - cache.get("t", 0) < 3600 * 1000:
+                data = cache.get("ev", [])
+        except Exception:
+            pass
+        if data is None:
+            url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            raw = urllib.request.urlopen(req, timeout=20).read()
+            arr = json.loads(raw)
+            ev = []
+            for it in arr:
+                try:
+                    if it.get("impact") != "High":
+                        continue
+                    if it.get("country") not in ("USD", "US", "ALL"):
+                        continue
+                    dt = datetime.fromisoformat(it["date"].replace("Z", "+00:00"))
+                    ev.append({"t": int(dt.timestamp() * 1000),
+                               "title": it.get("title", "?"),
+                               "country": it.get("country", "")})
+                except Exception:
+                    continue
+            data = ev
+            try:
+                with open(ECON_CACHE_FILE, "w", encoding="utf-8") as f:
+                    json.dump({"t": _ms_now(), "ev": ev}, f, ensure_ascii=False)
+            except Exception:
+                pass
+        return data
+    except Exception:
+        return []
+
+def econ_warning():
+    """Предупреждение, если близко важное макро-событие (за 1.5 ч до и 1 ч после)."""
+    try:
+        tnow = _ms_now()
+        for ev in econ_events():
+            delta_min = (ev["t"] - tnow) / 60000.0
+            if -60 <= delta_min <= 90:
+                tm = datetime.fromtimestamp(ev["t"] / 1000, MSK)
+                if delta_min >= 0:
+                    return ("⚠ ВАЖНОЕ СОБЫТИЕ через {:.0f} мин: {} ({} {:02d}:{:02d} МСК) — "
+                            "лучше воздержаться от входов".format(
+                                delta_min, ev["title"], ev["country"], tm.hour, tm.minute))
+                else:
+                    return ("⚠ ТОЛЬКО ЧТО прошло важное событие: {} — "
+                            "рынок нестабилен, лучше воздержаться от входов".format(ev["title"]))
+    except Exception:
+        pass
+    return None
+
 def tg_send(text):
+    _warn = econ_warning()
+    if _warn:
+        text = text + "\n\n" + _warn
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = os.environ.get("TELEGRAM_CHAT_ID")
     if token and chat:
@@ -320,22 +390,6 @@ def find_states(c, rsi, cci, av, vv, lows, highs, sup_clusters, res_clusters):
 
 
 # ---------------- историческая справка ----------------
-def model_outcome(c, entry_i, stop, take):
-    """Возвращает R (доля риска) или None, если исход не определён за MAX_BARS_TO_EXIT баров."""
-    n = len(c)
-    entry = c[entry_i]
-    risk = (entry - stop) if take > entry else (stop - entry)
-    if risk <= 0:
-        return None
-    is_long = take > entry
-    for j in range(entry_i + 1, min(n, entry_i + MAX_BARS_TO_EXIT)):
-        if is_long:
-            if c and False:
-                pass
-        # симуляция по закрытиям свечей (без intrabar): консервативно
-        hi = None
-    return None
-
 def history_stats(data, side):
     """Находит в истории аналогичные сетапы и моделирует исходы. Возвращает строку-справку."""
     c = data["c"]; h = data["h"]; l = data["l"]; v = data["v"]; ts = data["ts"]
@@ -492,7 +546,7 @@ def msg_forming(pair, rec, c, rsi, cci, vv, av, ts):
     i1, i2 = rec["i1"], rec["i2"]
     side = rec["side"]
     dirn = "LONG" if side == "long" else "SHORT"
-    e1, e2 = (c[i1], c[i2]) if side == "long" else (c[i1], c[i2])
+    e1, e2 = c[i1], c[i2]
     ext1 = "лоу" if side == "long" else "хай"
     ext2 = "новый лоу" if side == "long" else "новый хай"
     rsi1, rsi2 = rsi[i1], rsi[i2]
@@ -521,7 +575,6 @@ def msg_signal(pair, rec, data_full, ind, inst=""):
     side = rec["side"]
     dirn = "ЛОНГ" if side == "long" else "ШОРТ"
     price_now = c[-1]
-    entry_ref = c[entry_i]
     atr = ind["atr"]
     if side == "long":
         stop = min(data_full["l"][i1], data_full["l"][i2]) - STOP_BUF_ATR * (atr[entry_i] or 0)
