@@ -1,0 +1,4 @@
+history_cache/
+signals.log
+bot.log
+__pycache__/
